@@ -62,8 +62,9 @@ def shape_suites():
 def make_inputs(m, n, logical_k, seed):
     physical_k = logical_k
     torch.manual_seed(seed)
-    a_hp = torch.randn(m, physical_k, device="cuda", dtype=torch.bfloat16) * 0.5
-    b_hp = torch.randn(n, physical_k, device="cuda", dtype=torch.bfloat16) * 0.5
+    # uniform [-1, 1], per NVIDIA's GEMM performance measurement guideline
+    a_hp = torch.empty(m, physical_k, device="cuda", dtype=torch.bfloat16).uniform_(-1, 1)
+    b_hp = torch.empty(n, physical_k, device="cuda", dtype=torch.bfloat16).uniform_(-1, 1)
 
     a_fp4, sfa = quantize_nvfp4(a_hp)
     b_fp4, sfb = quantize_nvfp4(b_hp)
@@ -118,11 +119,21 @@ def rotator(buffers, kernel_fn):
     cycle = itertools.cycle(buffers)
     return lambda: kernel_fn(next(cycle))
 
+CLOCK_STABILIZATION_SECONDS = 3.0
+
+
 def timing(fn, warmup, profile, reps):
     torch.cuda.synchronize()
-    time.sleep(1.0)
-    for _ in range(warmup):
+    # run at least `warmup` iterations AND at least CLOCK_STABILIZATION_SECONDS
+    # of wall-clock time, so clocks reach their sustained frequency before
+    # profiling regardless of how fast a single iteration is -- a fixed
+    # iteration count alone can't guarantee this for small/fast shapes
+    # (NVIDIA CUTLASS GEMM performance measurement guideline)
+    t0 = time.time()
+    n = 0
+    while n < warmup or (time.time() - t0) < CLOCK_STABILIZATION_SECONDS:
         fn()
+        n += 1
     torch.cuda.synchronize()
     samples = []
     for _ in range(reps):
@@ -204,8 +215,8 @@ def parse_args():
     )
     parser.add_argument("--categories", nargs="+", choices=CATEGORIES,
                         default=list(CATEGORIES))
-    parser.add_argument("--warmup", type=int, default=1000)
-    parser.add_argument("--profile", type=int, default=1000)
+    parser.add_argument("--warmup", type=int, default=10000)
+    parser.add_argument("--profile", type=int, default=4000)
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-buffer-copies", type=int, default=64,

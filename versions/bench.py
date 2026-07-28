@@ -1,4 +1,5 @@
 import argparse
+import itertools
 import os
 import time
 from pathlib import Path
@@ -17,8 +18,12 @@ BLOCK = 16
 F4_MAX = 6.0
 DEV = "cuda"
 
-WARMUP_ITERS = 500
-PROFILE_ITERS = 100
+# NVIDIA CUTLASS GEMM performance measurement guideline: 10,000 warmup /
+# 4,000 profiling iterations for large Blackwell problems.
+WARMUP_ITERS = 10000
+PROFILE_ITERS = 4000
+CLOCK_STABILIZATION_SECONDS = 3.0
+MAX_BUFFER_COPIES = 64
 PEAK_GBPS = 8000.0
 VERSIONS = ("cublas", "v1", "v2", "v3", "v4", "v5", "v6")
 
@@ -56,8 +61,9 @@ def quantize_nvfp4(x_bf16):
 
 def make_inputs(M, N, K, seed=0):
     torch.manual_seed(seed)
-    a_hp = torch.randn(M, K, device=DEV, dtype=torch.bfloat16) * 0.5
-    b_hp = torch.randn(N, K, device=DEV, dtype=torch.bfloat16) * 0.5
+    # uniform [-1, 1], per NVIDIA's GEMM performance measurement guideline
+    a_hp = torch.empty(M, K, device=DEV, dtype=torch.bfloat16).uniform_(-1, 1)
+    b_hp = torch.empty(N, K, device=DEV, dtype=torch.bfloat16).uniform_(-1, 1)
     a_fp4, sfa = quantize_nvfp4(a_hp)
     b_fp4, sfb = quantize_nvfp4(b_hp)
     sfa_blk_fp8 = to_blocked(sfa).contiguous()
@@ -75,6 +81,30 @@ def make_inputs(M, N, K, seed=0):
         "sfa_blk_fp8": sfa_blk_fp8,
         "sfb_blk_fp8": sfb_blk_fp8,
     }
+
+
+def l2_cache_bytes():
+    return torch.cuda.get_device_properties(0).L2_cache_size
+
+
+def buffer_footprint(g):
+    return (g["a_u8"].numel() + g["b_u8"].numel()
+            + g["sfa_blk"].numel() + g["sfb_blk"].numel())
+
+
+def make_rotating_buffers(M, N, K, seed, max_copies=MAX_BUFFER_COPIES):
+    # NVIDIA's GEMM performance measurement guideline: rotate through enough
+    # duplicate input buffers that their total footprint is >= 2x the L2
+    # cache capacity, so repeated iterations can't artificially cache-hit on
+    # the same data.
+    g0 = make_inputs(M, N, K, seed)
+    n_copies = max(1, min(max_copies, -(-2 * l2_cache_bytes() // buffer_footprint(g0))))
+    return [g0] + [make_inputs(M, N, K, seed + i) for i in range(1, n_copies)]
+
+
+def rotator(buffers, kernel_fn):
+    cycle = itertools.cycle(buffers)
+    return lambda: kernel_fn(next(cycle))
 
 def ref_scaled_mm(g):
     sfa_sw = to_blocked(g["sfa"]).view(torch.float8_e4m3fn)
@@ -102,23 +132,24 @@ def cublas_scaled_mm(g):
         out_dtype=torch.bfloat16,
     )
 
-def launch_fn(ext, version, g, M, N, K):
-    a, b = g["a_u8"], g["b_u8"]
-    sfa, sfb = g["sfa_blk"], g["sfb_blk"]
+def make_kernel_fn(ext, version, M, N, K):
+    """Returns a function of a single input buffer `g` -- callable both on a
+    fixed g (for the one-time correctness check) and through `rotator` across
+    many rotating buffers (for the timed loop)."""
     if version == "cublas":
-        return lambda: cublas_scaled_mm(g)
+        return lambda g: cublas_scaled_mm(g)
     if version == "v1":
-        return lambda: ext.v1(a, b, sfa, sfb, M, N, K)
+        return lambda g: ext.v1(g["a_u8"], g["b_u8"], g["sfa_blk"], g["sfb_blk"], M, N, K)
     if version == "v2":
-        return lambda: ext.v2(a, b, sfa, sfb, M, N, K)
+        return lambda g: ext.v2(g["a_u8"], g["b_u8"], g["sfa_blk"], g["sfb_blk"], M, N, K)
     if version == "v3":
-        return lambda: ext.v3(a, b, sfa, sfb, M, N, K)
+        return lambda g: ext.v3(g["a_u8"], g["b_u8"], g["sfa_blk"], g["sfb_blk"], M, N, K)
     if version == "v4":
-        return lambda: ext.v4(a, b, sfa, sfb, M, N, K)
+        return lambda g: ext.v4(g["a_u8"], g["b_u8"], g["sfa_blk"], g["sfb_blk"], M, N, K)
     if version == "v5":
-        return lambda: ext.v5(a, b, sfa, sfb, M, N, K)
+        return lambda g: ext.v5(g["a_u8"], g["b_u8"], g["sfa_blk"], g["sfb_blk"], M, N, K)
     if version == "v6":
-        return lambda: ext.v6(a, b, sfa, sfb, M, N, K)
+        return lambda g: ext.v6(g["a_u8"], g["b_u8"], g["sfa_blk"], g["sfb_blk"], M, N, K)
     raise ValueError(f"unknown version: {version}")
 
 def bytes_moved(M, N, K):
@@ -140,15 +171,28 @@ def format_result(version, err, ms, M, N, K):
         f"{tflops:7.1f} TFLOP/s  {gbps:7.0f} GB/s ({bw_pct:4.1f}%)"
     )
 
-def benchmark_version(ext, version, g, ref, M, N, K, warmup_iters, profile_iters):
-    fn = launch_fn(ext, version, g, M, N, K)
-    out = fn()
+def benchmark_version(ext, version, buffers, ref, M, N, K, warmup_iters, profile_iters):
+    kernel_fn = make_kernel_fn(ext, version, M, N, K)
+
+    # correctness check on the first buffer, before any timing
+    out = kernel_fn(buffers[0])
     torch.cuda.synchronize()
     err = (out.float() - ref.float()).abs().max().item()
 
+    # timed loop rotates through all buffers so repeated iterations can't
+    # artificially cache-hit on the same data (see make_rotating_buffers)
+    fn = rotator(buffers, kernel_fn)
+
     torch.cuda.synchronize()
-    for _ in range(warmup_iters):
+    # run at least `warmup_iters` iterations AND at least
+    # CLOCK_STABILIZATION_SECONDS of wall-clock time, so clocks reach their
+    # sustained frequency before profiling regardless of how fast a single
+    # iteration is (NVIDIA CUTLASS GEMM performance measurement guideline)
+    t0 = time.time()
+    n = 0
+    while n < warmup_iters or (time.time() - t0) < CLOCK_STABILIZATION_SECONDS:
         fn()
+        n += 1
     torch.cuda.synchronize()
 
     start = torch.cuda.Event(enable_timing=True)
@@ -162,15 +206,15 @@ def benchmark_version(ext, version, g, ref, M, N, K, warmup_iters, profile_iters
     ms = start.elapsed_time(end) / profile_iters
     print(format_result(version, err, ms, M, N, K), flush=True)
 
-def run_size(ext, size, versions, warmup_iters, profile_iters):
+def run_size(ext, size, versions, warmup_iters, profile_iters, max_buffer_copies):
     M = N = K = size
     print(f"\n=== M=N=K={size} ===", flush=True)
-    g = make_inputs(M, N, K)
-    ref = ref_scaled_mm(g)
+    buffers = make_rotating_buffers(M, N, K, seed=0, max_copies=max_buffer_copies)
+    ref = ref_scaled_mm(buffers[0])
     torch.cuda.synchronize()
 
     for idx, version in enumerate(versions):
-        benchmark_version(ext, version, g, ref, M, N, K, warmup_iters, profile_iters)
+        benchmark_version(ext, version, buffers, ref, M, N, K, warmup_iters, profile_iters)
         if idx + 1 < len(versions):
             torch.cuda.synchronize()
             time.sleep(5)
@@ -181,6 +225,9 @@ def parse_args():
     ap.add_argument("--sizes", type=int, nargs="+", choices=(1024, 2048, 4096, 8192, 16384), default=[4096, 8192])
     ap.add_argument("--warmup", type=int, default=WARMUP_ITERS)
     ap.add_argument("--profile", type=int, default=PROFILE_ITERS)
+    ap.add_argument("--max-buffer-copies", type=int, default=MAX_BUFFER_COPIES,
+                     help="cap on rotating input-buffer copies used to "
+                          "defeat false L2 hits across profile iterations")
     ap.add_argument("--verbose-build", action="store_true")
     ap.add_argument("--lineinfo", action="store_true")
     return ap.parse_args()
@@ -199,7 +246,7 @@ def main():
     print("build OK")
 
     for size in args.sizes:
-        run_size(ext, size, versions, args.warmup, args.profile)
+        run_size(ext, size, versions, args.warmup, args.profile, args.max_buffer_copies)
 
 if __name__ == "__main__":
     main()
